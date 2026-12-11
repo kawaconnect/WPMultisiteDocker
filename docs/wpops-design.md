@@ -66,6 +66,7 @@ anything, all JSON-capable):
 | `failover plan --to <origin> --sites a,b \| --all \| --down <list>` | Compute DNS changes. No side effects. |
 | `failover apply ...` | Same selection; backs up the zone, writes `state/overrides.json` *before* touching DNS, switches records, updates tunnel ingress. Partial failure leaves a resumable state. |
 | `failover rollback --sites ... \| --all` | Restore each domain's recorded original record exactly (A or CNAME, proxied flag, TTL). |
+| `failover apply\|rollback ... --planned \| --unplanned` | Run mode, see "Failover notices" below. `--planned` is the default. |
 | `backup sources` / `backup pull --source <name> [--label]` | Pull a full backup set from a source's sync API into `backups/<source>/<timestamp>/`, verify sizes and hashes, write `manifest.json`. |
 | `backup list` / `backup prune` | Retention: keep N weekly sets per source (configurable, default 4) plus any set marked `keep`. |
 | `backup schedule` | Shows/sets the schedule (`weekly:sun:03:00`, `daily:03:00`, cron string). The agent runs the schedule itself (no system cron needed). |
@@ -241,8 +242,63 @@ at most every 30 minutes; a restore also schedules a facts refresh.
 | `POST /v1/registry/sites/add {slug, stack, blog_id?, host?, domains?, cf_account?, primary?, name?, failover_to?}` | map a site (new, or this node's host of an existing one) |
 | `POST /v1/registry/sites/remove {slug, everywhere?}` | unmap it from this node (refused while a failover override is active) |
 | `POST /v1/siteguard/enroll {stack, replace?}` | enrol a key now |
+| `POST /v1/cron/start {stacks}` | start wp-cron (`compose up -d --no-deps wp-cron`) on these stacks of this node; `{results: [{stack, status: started\|failed, error?}]}`. Called by a rollback on the failover node ("Failover notices") |
 
 `GET /v1/status` gains `registry: {revision, sites, status counts}`.
+
+### Failover notices
+
+Every `failover apply` and `failover rollback` run has a mode:
+
+- `--planned` (the default; API body `"mode": "planned"` or no mode): an
+  operator or a planned procedure moves traffic on purpose (a switch-back to
+  the primary, a cutover). Nothing is e-mailed. The run records one
+  `failover.applied.planned` or `failover.rolledback.planned` event for the
+  whole invocation, which the bot lists and never e-mails. The operator
+  reports the operation once in their own channel.
+- `--unplanned` (API `"mode": "unplanned"`): the outage checker moves sites
+  that are down. An apply that switches sites records one `failover.applied`
+  event for all of its sites, which the bot e-mails: exactly one mail per
+  invocation, never one per site or batch. A quiet unplanned run (nothing
+  switched, nothing failed; or a rollback) records `<kind>.unplanned`.
+
+A failure (a domain that did not switch or restore) is e-mailed in either
+mode, once per key and window: the keys are `failover.applied:<to>:failed`
+and `failover.rolledback:failed`, and the same key is e-mailed once per
+`notify.repeat_window_seconds` (default 21600, six hours), kept in
+`state/notify-sent.json`. A repeat inside the window is recorded as
+`<kind>.repeat` and not e-mailed, so a switch-back in several batches that
+keeps failing sends one mail. An unplanned apply that switched sites and
+also had failures is the invocation's one mail (it lists the failures).
+
+Jobs of these runs are named `<mode>.failover.apply` and
+`<mode>.failover.rollback` (for example `planned.failover.rollback`) and carry
+`mode` in their params. Job kinds starting with `failover` are e-mailed by
+the bot when the job finishes, which made a second mail per invocation;
+the event is the only notice now. The `failover` lock is unchanged: one apply
+or rollback at a time per node.
+
+With `failover.cron_follows_traffic`, a rollback stops wp-cron on the stacks
+of this node that no longer serve a site, and the primary node's wp-cron must
+run again. The rollback lists it as `primary_cron`, one entry per primary
+node and stack: `node`, `stack`, `sites`, `command` (`wpops stack compose
+<stack> up -d --no-deps wp-cron`, to run there) and `status`:
+
+- `started`: this node called the primary's agent (`POST /v1/cron/start
+  {"stacks": [...]}`, which starts only wp-cron of known stacks) and it
+  started;
+- `failed`: the call or the start failed (`error` says why);
+- `not_started`: this node has no channel to the primary's agent.
+
+The channel is opt-in per node origin, in `config/wpops.json`:
+`failover.peer_agents.<node>.token_file` names a root-only file on this node
+holding that node's agent token (never in the repository), and
+`failover.peer_agents.<node>.url` overrides the inventory's agent URL (use
+an address the primary's agent actually listens on). Anything but `started`
+is written to the job log as a `WARNING` with the command, printed on stderr
+by `wpops failover rollback` (also with `--json`), counted in
+`primary_cron_pending` and kept in the audit log: an unstarted wp-cron is
+never silent.
 
 **Events** (`state/events.jsonl`, webhook; no e-mail): `registry.site_added`,
 `registry.site_removed`, `registry.site_changed` (`uid`, `site_id`, `slug`,

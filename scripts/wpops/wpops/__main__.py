@@ -94,13 +94,23 @@ def cmd_sites(args: argparse.Namespace) -> int:
 def cmd_failover(args: argparse.Namespace) -> int:
     inv, cfg = load_inventory(), node_config()
     node = cfg["node"]
+    # Planned unless the caller says --unplanned (the outage checker does):
+    # a forgotten flag on a manual run never e-mails support.
+    mode = notify.UNPLANNED if args.unplanned else notify.PLANNED
     if args.action == "rollback":
         sites, all_sites = _sel(args)
         domains = [d.strip() for d in (args.domains or "").split(",") if d.strip()]
-        job = _run_inline("failover.rollback", {"sites": sites, "all": all_sites, "domains": domains},
+        job = _run_inline(failover.job_kind("rollback", mode),
+                          {"sites": sites, "all": all_sites, "domains": domains, "mode": mode},
                           lambda j: failover.rollback(inv, _actor(), node, sites=sites, all_sites=all_sites,
-                                                      domains=domains or None, log=j.log))
+                                                      domains=domains or None, log=j.log, mode=mode))
         _out(args, job.as_dict(), None if args.json else f"{job.status}: {json.dumps(job.result or job.error, default=str)}")
+        # A primary's wp-cron that was not started is never silent (also with --json).
+        for c in (job.result or {}).get("primary_cron") or []:
+            if c.get("status") != "started":
+                print(f"WARNING wp-cron not started on {c['node']}/{c['stack']} "
+                      f"(sites: {', '.join(c.get('sites') or []) or '-'}): {c.get('error')}\n"
+                      f"  run on {c['node']}: ./scripts/wpops/bin/{c['command']}", file=sys.stderr)
         return 0 if job.status == "succeeded" else 1
     sites, all_sites = _sel(args)
     if args.down:
@@ -118,8 +128,9 @@ def cmd_failover(args: argparse.Namespace) -> int:
     if not args.yes:
         print("refusing to apply without --yes (run `failover plan` first)", file=sys.stderr)
         return 2
-    job = _run_inline("failover.apply", {"to": plan.to_origin, "domains": [c.domain for c in plan.changes]},
-                      lambda j: failover.apply(inv, plan, _actor(), node, log=j.log))
+    job = _run_inline(failover.job_kind("apply", mode),
+                      {"to": plan.to_origin, "domains": [c.domain for c in plan.changes], "mode": mode},
+                      lambda j: failover.apply(inv, plan, _actor(), node, log=j.log, mode=mode))
     _out(args, job.as_dict(), None if args.json else f"{job.status}: {json.dumps(job.result or job.error, default=str)}")
     return 0 if job.status == "succeeded" and not (job.result or {}).get("failed") else 1
 
@@ -580,7 +591,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--to", help="target origin (node)")
     s.add_argument("--stack", help="target stack on that node")
     s.add_argument("--yes", action="store_true", help="apply/rollback: required, confirms the DNS change (run plan first)")
-    s.set_defaults(fn=cmd_failover)
+    mg = s.add_mutually_exclusive_group()
+    mg.add_argument("--planned", dest="unplanned", action="store_false",
+                    help="default: an operator or planned procedure moves traffic; no e-mail (failures: once per notify.repeat_window_seconds)")
+    mg.add_argument("--unplanned", dest="unplanned", action="store_true",
+                    help="the outage checker moves sites that are down: one e-mail per invocation")
+    s.set_defaults(fn=cmd_failover, unplanned=False)
 
     s = sub.add_parser("backup", help="pull/list/prune/schedule/pause/resume backup sets")
     s.add_argument("action", choices=["sources", "list", "pull", "prune", "schedule", "pause", "resume", "keep", "delete"])

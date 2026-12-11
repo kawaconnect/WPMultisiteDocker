@@ -137,6 +137,78 @@ def event(kind: str, data: dict[str, Any]) -> dict[str, Any]:
     return ev
 
 
+# None: state.STATE_DIR / "notify-sent.json", resolved at call time so a
+# patched or relocated state directory is followed (tests pin it).
+NOTICES_FILE: "Path | None" = None
+DEFAULT_REPEAT_WINDOW = 6 * 3600
+
+# Failover run modes. "planned": an operator or a planned procedure moves
+# traffic on purpose (switch-backs, cutovers); nothing is e-mailed and the
+# event carries a kind the bot only lists. "unplanned": the outage checker
+# moved sites because they were down; one notice per event.
+PLANNED, UNPLANNED = "planned", "unplanned"
+MODES = (PLANNED, UNPLANNED)
+
+
+def check_mode(mode: str | None) -> str:
+    """The run mode, planned when not given: a forgotten flag never e-mails."""
+    mode = (mode or PLANNED).strip().lower()
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)} (got {mode!r})")
+    return mode
+
+
+def repeat_window() -> int:
+    try:
+        return max(0, int((node_config().get("notify") or {}).get("repeat_window_seconds", DEFAULT_REPEAT_WINDOW)))
+    except (TypeError, ValueError):
+        return DEFAULT_REPEAT_WINDOW
+
+
+def claim_notice(key: str, now: float | None = None) -> bool:
+    """True the first time `key` is seen within the repeat window (and record
+    it), False for a repeat. Kept in state/notify-sent.json under a lock, so
+    concurrent runs on one node agree."""
+    now = time.time() if now is None else now
+    window = repeat_window()
+    path = NOTICES_FILE if NOTICES_FILE is not None else state.STATE_DIR / "notify-sent.json"
+    state.ensure_dirs()
+    with state.locked("notify-sent", timeout=30):
+        try:
+            sent = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(sent, dict):
+                sent = {}
+        except (OSError, ValueError):
+            sent = {}
+        sent = {k: v for k, v in sent.items() if isinstance(v, (int, float)) and now - v < max(window, 1)}
+        fresh = key not in sent or window == 0
+        if fresh:
+            sent[key] = int(now)
+        state.write_private_text(path, json.dumps(sent, sort_keys=True) + "\n")
+    return fresh
+
+
+def failover_notice(kind: str, key: str, mode: str, alert: bool, subject: str, body: str,
+                    data: dict[str, Any], every_time: bool = False) -> dict[str, Any]:
+    """One notice for one failover invocation (all its sites together).
+
+    Only an alert uses `kind` (the bot e-mails it). every_time=True (an
+    unplanned failover that switched sites) e-mails every invocation once;
+    otherwise (a failure) only the first time `key` is seen within
+    notify.repeat_window_seconds. Everything else is recorded as
+    `<kind>.planned` (`<kind>.unplanned` for a quiet unplanned run) or
+    `<kind>.repeat`: listed, never e-mailed."""
+    data = {**data, "mode": mode}
+    if not alert:
+        return {"event": event(f"{kind}.{mode}", {"subject": subject, **data}), "notified": False, "reason": mode}
+    if not every_time and not claim_notice(key):
+        return {"event": event(f"{kind}.repeat", {"subject": subject, "key": key, **data}), "notified": False,
+                "reason": "repeat within notify.repeat_window_seconds"}
+    out = notify(kind, subject, body, {"key": key, **data})
+    out["notified"] = True
+    return out
+
+
 def notify(kind: str, subject: str, body: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
     """Record the event, then e-mail and webhook on a best-effort basis."""
     ev = record_event(kind, {"subject": subject, **(data or {})})

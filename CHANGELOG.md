@@ -4,6 +4,23 @@ Versions are git tags (`vX.Y.Z`). This repo has no build; tags mark reviewed sta
 
 ## [Unreleased]
 
+### Changed
+- `wpops failover apply | rollback` take `--planned` (default) or `--unplanned`; the agent API takes `"mode"`
+  (wpops 0.2.14). A planned run is never e-mailed: it records one `failover.applied.planned` /
+  `failover.rolledback.planned` event per invocation and runs as job `planned.failover.<action>`, which the bot only
+  lists. An unplanned apply that switched sites records one `failover.applied` event for all of its sites (one mail
+  per invocation). A failed apply or rollback is e-mailed in either mode, once per key within
+  `notify.repeat_window_seconds` (default six hours); repeats are recorded as `<kind>.repeat`. Before, every
+  `--sites` batch of a switch-back sent two mails (the event and the `failover.*` job).
+
+### Added
+- `wpops failover rollback` (with `failover.cron_follows_traffic`) returns `primary_cron`: per primary node and
+  stack the restored sites, the command that starts wp-cron there and a status. With a channel to the primary's
+  agent (`failover.peer_agents.<node>.token_file`, a root-only file, and an optional `url`) it starts wp-cron
+  through the new agent endpoint `POST /v1/cron/start` and reports `started` or `failed` per stack; without one the
+  status is `not_started`. Every entry that was not started is a `WARNING` in the job log and on stderr with the
+  command to run, and counts in `primary_cron_pending`.
+
 ### Docs
 
 - README: example screenshot in `docs/images/` (example data only).
