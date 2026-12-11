@@ -62,7 +62,7 @@ networks:
 
 services:
   mariadb:
-    image: mariadb:11.8.9
+    image: mariadb:11.8.10
     restart: "no"
     networks: [backend]
     volumes:
@@ -125,7 +125,7 @@ services:
           memory: 768M
 
   nginx:
-    image: nginx:1.31.9-alpine
+    image: nginx:1.31.11-alpine
     restart: "no"
     networks:
       frontend: {}

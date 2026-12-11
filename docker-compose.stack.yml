@@ -17,7 +17,7 @@ networks:
     name: ${WPOPS_EDGE_NETWORK:-wpops-edge}
 services:
   mariadb:
-    image: mariadb:11.8.9
+    image: mariadb:11.8.10
     restart: unless-stopped
     networks:
     - backend
@@ -59,7 +59,7 @@ services:
         limits:
           memory: 1G
   redis:
-    image: redis:8.10-alpine
+    image: redis:8.12-alpine
     restart: unless-stopped
     networks:
     - backend
@@ -108,7 +108,7 @@ services:
         limits:
           memory: 512M
   wordpress:
-    image: ${WORDPRESS_IMAGE:-wordpress:7.1.5-php8.3-fpm}
+    image: ${WORDPRESS_IMAGE:-wordpress:7.2.0-php8.3-fpm}
     restart: unless-stopped
     networks:
     - frontend
@@ -169,7 +169,7 @@ services:
         limits:
           memory: 1G
   nginx:
-    image: nginx:1.31.9-alpine
+    image: nginx:1.31.11-alpine
     restart: unless-stopped
     networks:
       frontend: {}

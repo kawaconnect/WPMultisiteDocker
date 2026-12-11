@@ -17,7 +17,7 @@ services:
   # MariaDB 11.8 LTS
   # ---------------------------------------------------------------------------
   mariadb:
-    image: mariadb:11.8.9
+    image: mariadb:11.8.10
     restart: unless-stopped
     networks:
       - backend
@@ -61,7 +61,7 @@ services:
   # Redis 8, Object Cache
   # ---------------------------------------------------------------------------
   redis:
-    image: redis:8.10-alpine
+    image: redis:8.12-alpine
     restart: unless-stopped
     networks:
       - backend
@@ -115,7 +115,7 @@ services:
   # ---------------------------------------------------------------------------
   # NOTE: $$ is docker-compose YAML escaping for a literal $ in the container
   wordpress:
-    image: wordpress:7.1.5-php8.3-fpm
+    image: wordpress:7.2.0-php8.3-fpm
     restart: unless-stopped
     networks:
       - frontend
@@ -235,7 +235,7 @@ services:
   # Nginx 1.31, Reverse Proxy + Static Files
   # ---------------------------------------------------------------------------
   nginx:
-    image: nginx:1.31.9-alpine
+    image: nginx:1.31.11-alpine
     restart: unless-stopped
     networks:
       - frontend
