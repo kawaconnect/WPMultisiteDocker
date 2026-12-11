@@ -394,6 +394,7 @@ NODE_DEFAULTS: dict[str, Any] = {
         "email_to": [],                   # [] = e-mail disabled on the node (the bot still e-mails)
         "email_from": "",
         "webhook_url": "",                # optional: POST JSON events here (the bot's /wpops/events)
+        "repeat_window_seconds": 21600,   # a failover failure notice with the same key is e-mailed once in this window
     },
     "failover": {
         "default_to": "",                 # origin to use when a caller does not say --to
@@ -402,6 +403,13 @@ NODE_DEFAULTS: dict[str, Any] = {
         # true = failover apply starts wp-cron on each stack it switches to,
         # rollback stops it again once no domain of that stack is served here.
         "cron_follows_traffic": False,
+        # Rollback starts the primary node's wp-cron through that node's agent
+        # (POST /v1/cron/start) when a channel is set up here, per node origin:
+        # {"<node>": {"token_file": "/etc/wpops/peer-<node>.token", "url": "..."}}.
+        # token_file: that node's agent token (root only, never in the repo);
+        # url: optional, default the inventory's agent URL. Without a channel the
+        # rollback result lists primary_cron with the command to run there.
+        "peer_agents": {},
     },
     # Admin gate: WordPress admin and login only after an Authentik outpost accepts the request
     # (docs/admin-gate.md). Per stack, the inventory flag `admin_gate` (true/false) overrides `default`.

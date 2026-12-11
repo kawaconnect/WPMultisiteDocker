@@ -303,11 +303,182 @@ def _set_cron(inv: Inventory, this_node: str, stacks: set[str], start: bool, log
     return changed
 
 
+CRON_UP = ("up", "-d", "--no-deps", "wp-cron")
+
+
+def cron_command(stack: str) -> str:
+    """The command an operator runs on a node to start one stack's wp-cron."""
+    return f"wpops stack compose {stack} " + " ".join(CRON_UP)
+
+
+def primary_cron(inv: Inventory, this_node: str, done: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """After a rollback with failover.cron_follows_traffic: the stacks whose
+    wp-cron must run again on the node that serves the sites now.
+
+    One entry per primary node origin and stack: node, stack, the sites of
+    this rollback on it and the command to run there. start_primary_cron()
+    starts them through the primary's agent when this node has a channel to
+    it, and sets each entry's status."""
+    from .config import node_config as _nc
+    if not (_nc().get("failover") or {}).get("cron_follows_traffic"):
+        return []
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for d in done:
+        primary = d.get("to") or ""
+        if d.get("status") != "restored" or not primary or primary == this_node:
+            continue
+        if not d.get("site"):
+            continue
+        try:
+            if inv.origin(primary).kind != "node":
+                continue
+            host = inv.site(d["site"]).host_on(primary) or {}
+        except (ConfigError, KeyError):
+            continue
+        stack = str(host.get("stack") or "")
+        if not stack:
+            continue
+        entry = out.setdefault((primary, stack), {"node": primary, "stack": stack, "sites": [],
+                                                  "command": cron_command(stack)})
+        if d["site"] not in entry["sites"]:
+            entry["sites"].append(d["site"])
+    return [out[k] for k in sorted(out)]
+
+
+def start_cron_here(inv: Inventory, this_node: str, stacks: list[str], log=print) -> list[dict[str, str]]:
+    """Start wp-cron on these stacks of this node (the agent's POST /v1/cron/start).
+
+    Per stack: {"stack", "status": "started" | "failed", "error"?}. Unknown
+    stacks fail; nothing else is touched."""
+    from .stacks import compose
+    origin = inv.origin(this_node)
+    out: list[dict[str, str]] = []
+    for st in stacks:
+        if st not in origin.stacks:
+            out.append({"stack": st, "status": "failed", "error": f"no stack '{st}' on {this_node}"})
+            continue
+        try:
+            r = compose(origin, st, *CRON_UP, check=False, timeout=180)
+        except ConfigError as exc:      # e.g. a secret 1Password could not supply
+            out.append({"stack": st, "status": "failed", "error": str(exc)[-300:]})
+            continue
+        if r.returncode == 0:
+            out.append({"stack": st, "status": "started"})
+            log(f"wp-cron started on {st}")
+        else:
+            err = (r.stderr or r.stdout or "").strip()[-300:] or f"exit {r.returncode}"
+            out.append({"stack": st, "status": "failed", "error": err})
+            log(f"wp-cron on {st}: {err}")
+    return out
+
+
+def peer_channel(inv: Inventory, node: str) -> tuple[str, str, str]:
+    """(url, token, "") to call `node`'s agent, or ("", "", reason) when this
+    node has no channel to it.
+
+    The channel is opt-in: failover.peer_agents.<node>.token_file names a
+    file (root only) holding that node's agent token; the URL is
+    failover.peer_agents.<node>.url or the inventory's agent URL. The token
+    is never logged or returned to callers."""
+    from .config import node_config as _nc
+    peer = ((_nc().get("failover") or {}).get("peer_agents") or {}).get(node) or {}
+    if not isinstance(peer, dict):
+        return "", "", f"failover.peer_agents.{node} must be an object"
+    try:
+        url = str(peer.get("url") or inv.origin(node).agent or "").rstrip("/")
+    except (ConfigError, KeyError):
+        url = str(peer.get("url") or "").rstrip("/")
+    token_file = str(peer.get("token_file") or "")
+    if not token_file:
+        return "", "", f"no channel to {node}'s agent (failover.peer_agents.{node}.token_file not set)"
+    if not url.startswith(("http://", "https://")):
+        return "", "", f"no agent URL for {node} (inventory origins.{node}.agent or failover.peer_agents.{node}.url)"
+    try:
+        token = Path(token_file).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        return "", "", f"cannot read the token file for {node}: {exc.strerror or exc}"
+    if not token:
+        return "", "", f"the token file for {node} is empty"
+    return url, token, ""
+
+
+def _peer_post(url: str, token: str, path: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
+    """POST JSON to another node's agent. Redirects are refused so the token
+    never goes anywhere else."""
+    import urllib.error
+    import urllib.request
+    from . import __version__
+    req = urllib.request.Request(url + path, data=json.dumps(body).encode(), method="POST", headers={
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+        "X-Actor": "peer-rollback", "User-Agent": f"wpops/{__version__}"})
+    try:
+        with notify._OPENER.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        hint = " (the agent there predates wpops 0.2.14)" if exc.code == 404 else ""
+        raise FailoverError(f"agent answered HTTP {exc.code}{hint}") from None
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise FailoverError(f"agent not reachable: {getattr(exc, 'reason', exc)}") from None
+    if not isinstance(data, dict):
+        raise FailoverError("agent answered with something other than an object")
+    return data
+
+
+def start_primary_cron(inv: Inventory, entries: list[dict[str, Any]], log=print) -> list[dict[str, Any]]:
+    """Start wp-cron on the primary nodes through their agents, where this
+    node has a channel (peer_channel); set each entry's "status":
+
+    - "started": the primary's agent started it;
+    - "failed": the call or the start failed ("error" says why);
+    - "not_started": no channel to that node ("error" says why).
+
+    Anything but "started" is logged as a WARNING with the command to run on
+    that node, so an unstarted wp-cron is never silent."""
+    channels: dict[str, tuple[str, str, str]] = {}
+    for e in entries:
+        node = e["node"]
+        if node not in channels:
+            channels[node] = peer_channel(inv, node)
+        url, token, reason = channels[node]
+        if reason:
+            e.update(status="not_started", error=reason)
+        else:
+            try:
+                res = _peer_post(url, token, "/v1/cron/start", {"stacks": [e["stack"]]}, timeout=210)
+                row = next((r for r in res.get("results") or [] if isinstance(r, dict) and r.get("stack") == e["stack"]), None)
+                if row and row.get("status") == "started":
+                    e.update(status="started")
+                else:
+                    e.update(status="failed", error=str((row or {}).get("error") or "no result for this stack")[-300:])
+            except FailoverError as exc:
+                e.update(status="failed", error=str(exc))
+        sites = ", ".join(e.get("sites") or []) or "-"
+        if e["status"] == "started":
+            log(f"wp-cron started on {node}/{e['stack']} (sites: {sites})")
+        else:
+            log(f"WARNING wp-cron NOT started on {node}/{e['stack']} (sites: {sites}): {e['error']}. "
+                f"Run on {node}: {e['command']}")
+    return entries
+
+
 # ------------------------------------------------------------------ apply
 
+def job_kind(action: str, mode: str | None) -> str:
+    """Job kind of a failover run: "planned.failover.apply", "unplanned.failover.rollback".
+
+    The kind carries the mode so job readers can tell the two apart, and it
+    does not start with "failover": the Uptime-Discord-Bot e-mails every
+    finished job whose kind does, which made two mails per invocation (job and
+    event). The single notice is the failover.* event (notify.failover_notice)."""
+    return f"{notify.check_mode(mode)}.failover.{action}"
+
+
 def apply(inv: Inventory, p: Plan, actor: str, this_node: str, accounts: dict | None = None,
-          log=print) -> dict[str, Any]:
-    """Execute a plan. Idempotent: domains already overridden are skipped."""
+          log=print, mode: str | None = None) -> dict[str, Any]:
+    """Execute a plan. Idempotent: domains already overridden are skipped.
+
+    mode: "planned" (default) or "unplanned"; see notify.failover_notice."""
+    mode = notify.check_mode(mode)
     accounts = accounts if accounts is not None else cf_accounts(load_env())
     if any(c.to_origin != this_node for c in p.changes):
         raise FailoverError('run apply on the target node so its aliases can be prepared before DNS')
@@ -391,22 +562,34 @@ def apply(inv: Inventory, p: Plan, actor: str, this_node: str, accounts: dict | 
     cron = _set_cron(inv, this_node, switched_stacks, True, log)
     state.audit(actor, "failover.apply", {"to": p.to_origin, "done": done, "failed": failed, "cron_started": cron})
     switched = [d["domain"] for d in done if d.get("status") == "switched"]
+    notice = None
     if switched or failed:
-        notify.notify(
+        # One notice for the whole invocation. Planned runs are only listed.
+        # An unplanned failover that switched sites is e-mailed once per
+        # invocation; a failure (either mode) once per key and repeat window.
+        notice = notify.failover_notice(
             "failover.applied",
+            f"failover.applied:{p.to_origin}" + (":failed" if failed else ""),
+            mode, mode == notify.UNPLANNED or bool(failed),
             f"[wpops] FAILOVER to {p.to_origin}: {len(switched)} domain(s) switched" + (f", {len(failed)} failed" if failed else ""),
             "Domains now served by the backup node:\n  " + "\n  ".join(switched or ["none"]) +
             ("\nFailures:\n  " + "\n  ".join(json.dumps(f) for f in failed) if failed else "") +
-            f"\nActor: {actor}\nRoll back with: wpops failover rollback --sites ...\n",
+            f"\nActor: {actor}\nRoll back with: wpops failover rollback --sites ... --yes\n",
             {"to": p.to_origin, "domains": switched, "failed": failed, "actor": actor},
+            every_time=mode == notify.UNPLANNED and bool(switched),
         )
-    return {"done": done, "failed": failed, "overrides": state.overrides()}
+    return {"done": done, "failed": failed, "mode": mode, "notified": bool(notice and notice.get("notified")),
+            "overrides": state.overrides()}
 
 
 def rollback(inv: Inventory, actor: str, this_node: str, sites: list[str] | None = None,
              all_sites: bool = False, domains: list[str] | None = None, accounts: dict | None = None,
-             log=print) -> dict[str, Any]:
-    """Restore the original records for the selected overrides."""
+             log=print, mode: str | None = None) -> dict[str, Any]:
+    """Restore the original records for the selected overrides.
+
+    mode: "planned" (default) or "unplanned". A rollback is never an alert by
+    itself: only failures are e-mailed (once per event)."""
+    mode = notify.check_mode(mode)
     accounts = accounts if accounts is not None else cf_accounts(load_env())
     done: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
@@ -449,7 +632,8 @@ def rollback(inv: Inventory, actor: str, this_node: str, sites: list[str] | None
                 removed.setdefault((ov["cf_account"], ov["tunnel_id"]), []).extend(inv.site(ov["site"]).domains)
                 del ovs[domain]
                 state.save_overrides(ovs)
-                done.append({"domain": domain, "status": "restored", "to": ov["from"], "stack": ov.get("stack", "")})
+                done.append({"domain": domain, "status": "restored", "to": ov["from"], "stack": ov.get("stack", ""),
+                             "site": ov.get("site", "")})
                 log(f"restored {domain} -> {ov['from']}")
             except (CfError, Exception) as exc:  # noqa: BLE001
                 ov["status"] = "rollback-failed"
@@ -475,17 +659,27 @@ def rollback(inv: Inventory, actor: str, this_node: str, sites: list[str] | None
     serving = {ov.get("stack") for ov in state.overrides().values() if ov.get("to") == this_node}
     idle = {d.get("stack") for d in done if d.get("status") == "restored" and d.get("stack")} - serving
     cron = _set_cron(inv, this_node, idle, False, log)
-    state.audit(actor, "failover.rollback", {"done": done, "failed": failed, "cron_stopped": cron})
+    # The primary's wp-cron: started through its agent when this node can
+    # reach it, otherwise listed with the command to run there (never silent).
+    start_there = start_primary_cron(inv, primary_cron(inv, this_node, done), log)
+    cron_pending = [c for c in start_there if c.get("status") != "started"]
+    state.audit(actor, "failover.rollback", {"done": done, "failed": failed, "cron_stopped": cron,
+                                             "primary_cron": start_there})
     restored = [d["domain"] for d in done if d.get("status") == "restored"]
+    notice = None
     if restored or failed:
-        notify.notify(
-            "failover.rolledback",
+        notice = notify.failover_notice(
+            "failover.rolledback", "failover.rolledback:failed", mode, bool(failed),
             f"[wpops] ROLLBACK: {len(restored)} domain(s) back on primary" + (f", {len(failed)} failed" if failed else ""),
             "Domains restored to their primary:\n  " + "\n  ".join(restored or ["none"]) +
-            ("\nFailures:\n  " + "\n  ".join(json.dumps(f) for f in failed) if failed else "") + f"\nActor: {actor}\n",
-            {"domains": restored, "failed": failed, "actor": actor},
+            ("\nFailures:\n  " + "\n  ".join(json.dumps(f) for f in failed) if failed else "") +
+            "".join(f"\nwp-cron {c['status']} on {c['node']}/{c['stack']}" +
+                    ("" if c.get("status") == "started" else f": {c.get('error')}; run there: {c['command']}")
+                    for c in start_there) + f"\nActor: {actor}\n",
+            {"domains": restored, "failed": failed, "actor": actor, "primary_cron": start_there},
         )
-    return {"done": done, "failed": failed, "overrides": state.overrides()}
+    return {"done": done, "failed": failed, "mode": mode, "notified": bool(notice and notice.get("notified")),
+            "primary_cron": start_there, "primary_cron_pending": len(cron_pending), "overrides": state.overrides()}
 
 
 def live_status(inv: Inventory, accounts: dict | None = None) -> list[dict[str, Any]]:

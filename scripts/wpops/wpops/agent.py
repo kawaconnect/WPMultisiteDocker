@@ -199,15 +199,18 @@ class Agent:
             if p == ["failover", "plan"]:
                 return self._plan(body).as_dict()
             if p == ["failover", "apply"]:
+                mode = self._mode(body)
                 plan = self._plan(body)
                 if not plan.changes:
                     return {"job": None, "plan": plan.as_dict(), "message": "nothing to switch"}
-                job = jobs.Job("failover.apply", {"to": plan.to_origin, "domains": [c.domain for c in plan.changes]}, actor)
-                jobs.start_background(job, lambda j: failover.apply(self.inv, plan, actor, self.node(), log=j.log))
-                return {"job": job.id, "plan": plan.as_dict()}
+                job = jobs.Job(failover.job_kind("apply", mode),
+                               {"to": plan.to_origin, "domains": [c.domain for c in plan.changes], "mode": mode}, actor)
+                jobs.start_background(job, lambda j: failover.apply(self.inv, plan, actor, self.node(), log=j.log, mode=mode))
+                return {"job": job.id, "plan": plan.as_dict(), "mode": mode}
             if p == ["failover", "rollback"]:
                 sel = self._selection(body)
-                job = jobs.Job("failover.rollback", {k: v for k, v in sel.items() if v}, actor)
+                mode = self._mode(body)
+                job = jobs.Job(failover.job_kind("rollback", mode), {**{k: v for k, v in sel.items() if v}, "mode": mode}, actor)
                 domains = body.get("domains")
                 if domains is not None:
                     if not isinstance(domains, list) or not all(isinstance(d, str) and _HOST_RE.match(d.lower()) for d in domains):
@@ -215,8 +218,8 @@ class Agent:
                     domains = [d.lower() for d in domains]
                 jobs.start_background(job, lambda j: failover.rollback(
                     self.inv, actor, self.node(), sites=sel["sites"], all_sites=sel["all"],
-                    domains=domains, log=j.log))
-                return {"job": job.id}
+                    domains=domains, log=j.log, mode=mode))
+                return {"job": job.id, "mode": mode}
             if p == ["backups", "pull"]:
                 source = body.get("source") or ""
                 if not isinstance(source, str) or source not in self.inv.sources():
@@ -328,10 +331,30 @@ class Agent:
                 result = siteguard.enroll(origin, stack, facts.get("siteguard"), host, replace=bool(body.get("replace")))
                 state.audit(actor, "siteguard.enroll", {"stack": stack, "result": {k: v for k, v in result.items() if k != "key"}})
                 return result
+            if p == ["cron", "start"]:
+                # A rollback on another node asks this (primary) node to start
+                # the wp-cron of the stacks it serves again. Only wp-cron is
+                # started (compose up -d --no-deps wp-cron); unknown stacks fail.
+                stacks = _str_list(body.get("stacks"), "stacks")
+                if not stacks or len(stacks) > 200:
+                    raise ApiError(400, "stacks must be a non-empty list (at most 200)")
+                results = failover.start_cron_here(self.inv, self.node(), stacks, log=lambda s: None)
+                state.audit(actor, "cron.start", {"results": results})
+                return {"results": results}
             if p == ["notify", "test"]:
                 return notify.notify("test", "[wpops] test notification", "This is a test from the wpops agent.", {})
             raise ApiError(404, "not found")
         raise ApiError(405, "method not allowed")
+
+    def _mode(self, body: dict[str, Any]) -> str:
+        """Failover run mode from the body: "planned" (default) or "unplanned"."""
+        mode = body.get("mode")
+        if mode is not None and not isinstance(mode, str):
+            raise ApiError(400, "mode must be a string")
+        try:
+            return notify.check_mode(mode)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
 
     def _selection(self, body: dict[str, Any]) -> dict[str, Any]:
         sites = body.get("sites") or []

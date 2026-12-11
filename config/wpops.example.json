@@ -3,7 +3,7 @@
   "agent": {"bind": ["127.0.0.1"], "port": 8787, "public_url": "https://ops.standby.example.net", "rate_limit_per_min": 120},
   "backup": {"schedule": "weekly:sun:03:30", "retain_sets": 4, "sources": [], "pull_timeout_min": 180, "entities": ["plugins", "themes", "uploads", "others"], "auto_apply": false},
   "restore": {"cleanup_imported": true},
-  "notify": {"email_to": [], "email_from": "", "webhook_url": ""},
+  "notify": {"email_to": [], "email_from": "", "webhook_url": "", "repeat_window_seconds": 21600},
   "failover": {"default_to": "", "tunnel_service": "http://nginx:80"},
   "admin_gate": {"enabled": false, "auth_url": "https://auth.example.net", "default": true},
   "registry": {"enabled": true, "facts_interval_min": 360, "health_timeout": 15, "siteguard_enroll": "auto", "stale_after_min": 30}
